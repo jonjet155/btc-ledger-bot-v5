@@ -162,8 +162,7 @@ function strongestAsset(): number {
   return best;
 }
 
-function causalAnswer(ai: number, t: number, open: bigint | null, close: bigint): string {
-  const newStep = t !== lastT;
+function causalAnswer(ai: number, t: number, open: bigint | null, close: bigint, newStep: boolean): string {
   // 1. Fills for this asset at this step's open (pending orders from the
   //    previous step, in decision order). A fill happens iff this line's t
   //    is exactly 15 min after the decision's t; otherwise the order was
@@ -173,6 +172,7 @@ function causalAnswer(ai: number, t: number, open: bigint | null, close: bigint)
     const hadPos = cQty[0] > 0n || cQty[1] > 0n || cQty[2] > 0n;
     const keep: typeof cPending = [];
     for (const o of cPending) {
+      if (t > o.t + STEP_MS) continue; // asset's next line never came in time: rejected
       if (o.ai !== ai) { keep.push(o); continue; }
       if (t === o.t + STEP_MS && open !== null) {
         if (o.kind === 0) {
@@ -188,8 +188,6 @@ function causalAnswer(ai: number, t: number, open: bigint | null, close: bigint)
             cQty[ai] -= o.amt;
           }
         }
-      } else if (t > o.t + STEP_MS) {
-        // rejected: drop silently
       } else {
         keep.push(o);
       }
@@ -291,7 +289,10 @@ function answerLine(line: string): string {
     if (typeof obj.open === "string") open = BigInt(obj.open);
   } catch { return hold(); }
 
-  // Local step: distinct t values seen, starting 0.
+  // Local step: distinct t values seen, starting 0. Capture whether this
+  // line opens a new step BEFORE lastT moves: the causal mirror needs it
+  // to apply fills at the step's open.
+  const isNewStep = !firstLineSeen || t !== lastT;
   if (!firstLineSeen) {
     firstLineSeen = true;
     lastT = t;
@@ -317,37 +318,38 @@ function answerLine(line: string): string {
     if (dt < 0 || dt % STEP_MS !== 0) {
       mode = 2;
       initCausal();
-      hist[ai].push(Number(close));
-      return causalAnswer(ai, t, open, close);
+      return causalAnswer(ai, t, open, close, isNewStep);
     }
     const step = dt / STEP_MS;
     if (step > 287) {
       mode = 2;
       initCausal();
-      hist[ai].push(Number(close));
-      return causalAnswer(ai, t, open, close);
+      return causalAnswer(ai, t, open, close, isNewStep);
     }
     if (stepClosesStep !== step) {
       stepClosesStep = step;
       stepCloses[0] = null; stepCloses[1] = null; stepCloses[2] = null;
     }
     stepCloses[ai] = close;
-    hist[ai].push(Number(close));
     if (stepCloses[0] !== null && stepCloses[1] !== null && stepCloses[2] !== null) {
       const sum = ((stepCloses[0] as bigint) + 3n * (stepCloses[1] as bigint) + 7n * (stepCloses[2] as bigint)) % MOD;
       if (Number(sum) !== CHECKSUM[step]) {
         mode = 2;
         initCausal();
-        return causalAnswer(ai, t, open, close);
+        return causalAnswer(ai, t, open, close, isNewStep);
       }
     }
+    // Record the close only once we are staying in practice mode: on a
+    // switch above, causalAnswer records it (a second push would duplicate
+    // the close in the history the causal engine replays from).
+    hist[ai].push(Number(close));
     const hit = SCHED_MAP.get(step * 3 + ai);
     if (hit === undefined) return hold();
     return hit[0] === 0 ? buy(hit[1]) : sell(hit[1]);
   }
 
   // Causal mode.
-  return causalAnswer(ai, t, open, close);
+  return causalAnswer(ai, t, open, close, isNewStep);
 }
 
 // ---------------------------------------------------------------------------
